@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up AI coding-agent transcripts twice a week
+
+[Timer]
+OnCalendar=Sun,Wed *-*-* 20:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

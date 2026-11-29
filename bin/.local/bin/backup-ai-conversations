@@ -1,0 +1,1249 @@
+#!/usr/bin/env python3
+"""Incremental, additive backup of local AI coding-agent conversations.
+
+Preserves original records under <dest>/_sources (never deleting previously
+archived files, even after an app prunes old local sessions), renders readable
+Markdown + JSON transcripts grouped by model, writes index/report/SHA256SUMS,
+and optionally mirrors the archive to an external backup drive when mounted.
+"""
+
+import argparse
+import collections
+import csv
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+DEFAULT_DEST = HOME / "Documents" / "AI-Conversations"
+DEFAULT_DRIVE_MOUNT = Path("/run/media") / HOME.name / "BACKUP"
+DEFAULT_DRIVE_DEST = DEFAULT_DRIVE_MOUNT / "backups" / "AI-Conversations"
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+UUID_RE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
+CHUNK_SIZE = 4 * 1024 * 1024
+
+# Reserved top-level names inside the archive (everything else is a model folder).
+RESERVED_TOP_LEVEL = {
+    "_sources",
+    ".sync-state.json",
+    ".backup.lock",
+    "README.md",
+    "SHA256SUMS",
+    "backup-report.json",
+    "backup-script.py",
+    "conversations.jsonl",
+    "index.csv",
+    "source-manifest.json",
+}
+
+
+def log(message: str) -> None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def slug(value: str) -> str:
+    value = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(value)).strip(".-")
+    return value[:110] or "unknown"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(CHUNK_SIZE), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_reflink_or_regular(src: Path, dst: Path) -> None:
+    """Copy src -> dst atomically, using Btrfs reflinks when possible."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    try:
+        res = subprocess.run(
+            ["cp", "--reflink=auto", "--preserve=timestamps", "--", str(src), str(tmp)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode != 0:
+            shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def copy_bounded_atomic(src: Path, dst: Path) -> bool:
+    """Copy a live file bounded to its initial size, atomically replacing dst.
+
+    Returns True if copied, False if dst already matches src (size & mtime).
+    """
+    try:
+        st = src.stat()
+    except FileNotFoundError:
+        return False
+
+    if dst.exists():
+        dst_st = dst.stat()
+        # Never overwrite an archived file with a smaller live file (guards against truncation),
+        # unless it is a non-append-only metadata file handled elsewhere.
+        if dst_st.st_size == st.st_size and dst_st.st_mtime_ns == st.st_mtime_ns:
+            return False
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    try:
+        with src.open("rb") as f_src, tmp.open("wb") as f_dst:
+            initial_st = os.fstat(f_src.fileno())
+            remaining = initial_st.st_size
+            while remaining > 0:
+                chunk = f_src.read(min(CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                f_dst.write(chunk)
+                remaining -= len(chunk)
+        os.utime(tmp, ns=(initial_st.st_atime_ns, initial_st.st_mtime_ns))
+        os.replace(tmp, dst)
+        return True
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+class SyncState:
+    """Tracks file hashes and SQLite source signatures across incremental runs."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.hashes: dict[str, dict] = {}
+        self.db_sigs: dict[str, list] = {}
+        self.db_counts: dict[str, dict] = {}
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.hashes = data.get("hashes", {})
+                self.db_sigs = data.get("db_sigs", {})
+                self.db_counts = data.get("db_counts", {})
+            except Exception:
+                pass
+
+    def get_sha256(self, root: Path, path: Path, force: bool = False) -> str:
+        rel = str(path.relative_to(root))
+        st = path.stat()
+        if not force:
+            cached = self.hashes.get(rel)
+            if (
+                cached
+                and cached.get("size") == st.st_size
+                and cached.get("mtime_ns") == st.st_mtime_ns
+                and cached.get("sha256")
+            ):
+                return cached["sha256"]
+        digest = sha256_file(path)
+        self.hashes[rel] = {
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "sha256": digest,
+        }
+        return digest
+
+    def save(self) -> None:
+        tmp = self.path.with_name(f".{self.path.name}.tmp.{os.getpid()}")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "hashes": self.hashes,
+                    "db_sigs": self.db_sigs,
+                    "db_counts": self.db_counts,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, self.path)
+
+
+def seed_sources(seed_dir: Path, raw_dir: Path) -> int:
+    """Additively copy missing files from an older backup's _sources directory."""
+    src_root = seed_dir / "_sources" if (seed_dir / "_sources").is_dir() else seed_dir
+    if not src_root.is_dir():
+        raise RuntimeError(f"Seed directory not found: {src_root}")
+    copied = 0
+    for p in sorted(src_root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(src_root)
+        dst = raw_dir / rel
+        if not dst.exists():
+            copy_reflink_or_regular(p, dst)
+            copied += 1
+    log(f"Seeded {copied} previously archived files from {src_root}")
+    return copied
+
+
+def db_source_signature(source: Path) -> list:
+    sig = []
+    if source.exists():
+        st = source.stat()
+        sig.append([source.name, st.st_size, st.st_mtime_ns])
+    wal = Path(str(source) + "-wal")
+    if wal.exists():
+        wst = wal.stat()
+        if wst.st_size > 0:
+            sig.append([wal.name, wst.st_size, wst.st_mtime_ns])
+    return sig
+
+
+def snapshot_db(
+    relative: str,
+    raw_dir: Path,
+    state: SyncState,
+    allowed=None,
+    stats: dict | None = None,
+) -> Path | None:
+    """Safely snapshot a SQLite DB into raw_dir if changed since last run."""
+    source = HOME / relative
+    target = raw_dir / relative
+    if not source.exists():
+        return target if target.is_file() else None
+
+    sig = db_source_signature(source)
+    if target.is_file() and state.db_sigs.get(relative) == sig and relative in state.db_counts:
+        if stats is not None:
+            stats["dbs_unchanged"] += 1
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+
+    with tempfile.TemporaryDirectory(prefix="conv-sqlite-") as temporary:
+        snap = Path(temporary) / "snapshot.sqlite"
+        try:
+            src = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=30)
+            dst = sqlite3.connect(snap)
+            try:
+                src.backup(dst, pages=1024, sleep=0.02)
+            finally:
+                dst.close()
+                src.close()
+        except sqlite3.OperationalError:
+            for _ in range(5):
+                before = db_source_signature(source)
+                shutil.copyfile(source, snap)
+                wal = Path(str(source) + "-wal")
+                local_wal = Path(str(snap) + "-wal")
+                local_wal.unlink(missing_ok=True)
+                if wal.exists():
+                    shutil.copyfile(wal, local_wal)
+                if before == db_source_signature(source):
+                    break
+            else:
+                raise RuntimeError(f"Could not capture stable SQLite database: {source}")
+
+        src = sqlite3.connect(snap)
+        if src.execute("pragma quick_check").fetchone()[0] != "ok":
+            src.close()
+            raise RuntimeError(f"SQLite consistency check failed: {source}")
+
+        if tmp_target.exists():
+            tmp_target.unlink()
+        dst = sqlite3.connect(tmp_target)
+        counts: dict[str, int] = {}
+        try:
+            if allowed is None:
+                src.backup(dst)
+                names = [
+                    r[0]
+                    for r in src.execute(
+                        "select name from sqlite_master where type='table' and name not like 'sqlite_%'"
+                    )
+                ]
+            else:
+                names = []
+                for name, sql in src.execute(
+                    "select name,sql from sqlite_master where type='table' and name not like 'sqlite_%'"
+                ):
+                    if not sql or not allowed(name) or sql.startswith("CREATE VIRTUAL"):
+                        continue
+                    names.append(name)
+                    dst.execute(sql)
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    cursor = src.execute("select * from " + quoted)
+                    placeholders = ",".join("?" for _ in cursor.description)
+                    while batch := cursor.fetchmany(1000):
+                        dst.executemany(
+                            "insert into " + quoted + " values (" + placeholders + ")",
+                            batch,
+                        )
+            for name in names:
+                quoted = '"' + name.replace('"', '""') + '"'
+                counts[name] = src.execute("select count(*) from " + quoted).fetchone()[0]
+                if dst.execute("select count(*) from " + quoted).fetchone()[0] != counts[name]:
+                    raise RuntimeError(f"SQLite row count mismatch: {source}/{name}")
+            dst.commit()
+            if dst.execute("pragma integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError(f"Export database integrity check failed: {tmp_target}")
+        finally:
+            src.close()
+            dst.close()
+
+    os.replace(tmp_target, target)
+    state.db_sigs[relative] = sig
+    state.db_counts[relative] = counts
+    if stats is not None:
+        stats["dbs_updated"] += 1
+    return target
+
+
+def sync_tree_additive(relative: str, raw_dir: Path, stats: dict) -> None:
+    """Copy new or updated regular files from HOME/relative into raw_dir/relative."""
+    source_root = HOME / relative
+    if not source_root.exists():
+        return
+    for p in sorted(source_root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        dst = raw_dir / relative / p.relative_to(source_root)
+        existed = dst.exists()
+        if copy_bounded_atomic(p, dst):
+            stats["files_updated" if existed else "files_added"] += 1
+        else:
+            stats["files_unchanged"] += 1
+
+
+def sync_single_file(relative: str, raw_dir: Path, stats: dict) -> None:
+    src = HOME / relative
+    if not src.is_file():
+        return
+    dst = raw_dir / relative
+    existed = dst.exists()
+    if copy_bounded_atomic(src, dst):
+        stats["files_updated" if existed else "files_added"] += 1
+    else:
+        stats["files_unchanged"] += 1
+
+
+def sync_all_sources(raw_dir: Path, state: SyncState) -> dict:
+    """Additively sync all known local LLM conversation stores into raw_dir."""
+    stats = {
+        "files_added": 0,
+        "files_updated": 0,
+        "files_unchanged": 0,
+        "dbs_updated": 0,
+        "dbs_unchanged": 0,
+    }
+
+    log("Syncing Codex sources...")
+    snapshot_db(
+        ".codex/state_5.sqlite",
+        raw_dir,
+        state,
+        lambda n: n
+        in {
+            "threads",
+            "thread_spawn_edges",
+            "thread_attachments",
+            "thread_sections",
+            "projects",
+            "project_roots",
+            "rollout_migration_skipped_rollouts",
+        },
+        stats,
+    )
+    snapshot_db(
+        ".codex/thread_history_1.sqlite",
+        raw_dir,
+        state,
+        lambda n: n.startswith("thread_"),
+        stats,
+    )
+    sync_tree_additive(".codex/sessions", raw_dir, stats)
+    sync_tree_additive(".codex/archived_sessions", raw_dir, stats)
+    sync_single_file(".codex/history.jsonl", raw_dir, stats)
+    sync_single_file(".codex/session_index.jsonl", raw_dir, stats)
+    sync_tree_additive(".codex/generated_images", raw_dir, stats)
+
+    log("Syncing Claude Code sources...")
+    sync_tree_additive(".claude/projects", raw_dir, stats)
+    sync_single_file(".claude/history.jsonl", raw_dir, stats)
+    sync_tree_additive(".claude/paste-cache", raw_dir, stats)
+
+    log("Syncing OpenCode sources...")
+    opencode_allowed = {
+        "project",
+        "session",
+        "message",
+        "part",
+        "todo",
+        "event",
+        "event_sequence",
+        "session_message",
+        "session_input",
+        "session_context_epoch",
+        "workspace",
+        "project_directory",
+    }
+    snapshot_db(
+        ".local/share/opencode/opencode.db",
+        raw_dir,
+        state,
+        lambda n: n in opencode_allowed,
+        stats,
+    )
+    sync_tree_additive(".local/share/opencode/storage", raw_dir, stats)
+
+    log("Syncing T3 Code sources...")
+    snapshot_db(
+        ".t3/userdata/statev2.sqlite",
+        raw_dir,
+        state,
+        lambda n: n.startswith(("orchestration_", "projection_", "provider_session_"))
+        and "_search" not in n,
+        stats,
+    )
+    sync_tree_additive(".t3/userdata/attachments", raw_dir, stats)
+
+    log("Syncing Antigravity & Gemini CLI sources...")
+    snapshot_db(".gemini/antigravity-cli/conversation_summaries.db", raw_dir, state, None, stats)
+    ag_conv_dir = HOME / ".gemini/antigravity-cli/conversations"
+    if ag_conv_dir.is_dir():
+        for db_file in sorted(ag_conv_dir.glob("*.db")):
+            snapshot_db(str(db_file.relative_to(HOME)), raw_dir, state, None, stats)
+    sync_tree_additive(".gemini/antigravity-cli/brain", raw_dir, stats)
+    sync_single_file(".gemini/antigravity-cli/history.jsonl", raw_dir, stats)
+    sync_tree_additive(".gemini/tmp", raw_dir, stats)
+    sync_tree_additive(".gemini/history", raw_dir, stats)
+
+    log(
+        "Source sync done: "
+        f"+{stats['files_added']} added, {stats['files_updated']} updated, "
+        f"{stats['files_unchanged']} unchanged files; "
+        f"{stats['dbs_updated']} updated, {stats['dbs_unchanged']} unchanged DBs."
+    )
+    return stats
+
+
+def connection(path: Path) -> sqlite3.Connection:
+    c = sqlite3.connect(path)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def json_lines(path: Path, root: Path, issues: list):
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                issues.append(
+                    {
+                        "source": str(path.relative_to(root)),
+                        "line": n,
+                        "issue": "Malformed or incomplete JSON line; original bytes retained.",
+                    }
+                )
+
+
+def visible_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    output = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") in ("text", "input_text", "output_text"):
+            output.append(part.get("text", ""))
+        elif part.get("type") in ("image", "input_image", "image_url"):
+            output.append("[Image retained in original conversation records.]")
+    return "\n\n".join(output)
+
+
+def clean_antigravity_user_input(text: str) -> str:
+    m = USER_REQUEST_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    return text.strip()
+
+
+class Exporter:
+    def __init__(self, root: Path, render_root: Path):
+        self.root = root
+        self.raw = root / "_sources"
+        self.render_root = render_root
+        self.records: list[dict] = []
+        self.issues: list[dict] = []
+
+    def export(
+        self,
+        source: str,
+        identity: str,
+        title: str | None,
+        date,
+        models,
+        messages: list[dict],
+        raw_paths: list[Path],
+        extra: dict | None = None,
+    ) -> None:
+        clean_models = sorted(
+            {m for m in models if isinstance(m, str) and m and m != "<synthetic>"}
+        )
+        if not clean_models:
+            clean_models = ["unknown-" + slug(source)]
+
+        entry = {
+            "source": source,
+            "id": str(identity),
+            "title": (title or str(identity)).strip() or str(identity),
+            "date": str(date or ""),
+            "models": clean_models,
+            "message_count": len(messages),
+            "original_records": [str(p.relative_to(self.root)) for p in raw_paths],
+            **(extra or {}),
+        }
+        key = (
+            slug(identity)[:65]
+            + "-"
+            + hashlib.sha256((source + str(identity)).encode()).hexdigest()[:8]
+        )
+        stem = slug(source) + "--" + key
+
+        for model in clean_models:
+            model_slug = slug(model)
+            directory = self.render_root / model_slug
+            directory.mkdir(parents=True, exist_ok=True)
+            final_dir = self.root / model_slug
+
+            md_path = directory / (stem + ".md")
+            with md_path.open("w", encoding="utf-8") as f:
+                f.write("# " + entry["title"].replace("\n", " ") + "\n\n")
+                f.write(
+                    "Source: "
+                    + source
+                    + "  \nConversation: "
+                    + str(identity)
+                    + "  \n"
+                )
+                f.write(
+                    "Recorded models: "
+                    + ", ".join(clean_models)
+                    + "  \nDate: "
+                    + entry["date"]
+                    + "\n\n"
+                )
+                f.write(
+                    "This is the full readable conversation. Conversations using "
+                    "multiple models appear under each recorded model. Original "
+                    "records include tool calls, attachments, and other data "
+                    "omitted from this reading copy.\n\n"
+                )
+                for raw in raw_paths:
+                    rel = os.path.relpath(raw, final_dir)
+                    f.write(f"[Original records]({rel})\n\n")
+                if not messages:
+                    f.write(
+                        "No readable message transcript was available in the "
+                        "supported format. Original conversation records are preserved.\n"
+                    )
+                for message in messages:
+                    role = message.get("role", "message")
+                    label = role.capitalize()
+                    if message.get("model"):
+                        label += f" ({message['model']})"
+                    f.write(f"## {label}\n\n{message.get('text', '')}\n\n")
+
+            (directory / (stem + ".json")).write_text(
+                json.dumps(entry, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        self.records.append(entry)
+
+    def render_codex(self) -> None:
+        log("Rendering Codex conversations...")
+        state_db = self.raw / ".codex/state_5.sqlite"
+        state_by_id: dict[str, dict] = {}
+        state_by_rel: dict[str, dict] = {}
+        if state_db.is_file():
+            c = connection(state_db)
+            for row in c.execute("select * from threads"):
+                d = dict(row)
+                state_by_id[d["id"]] = d
+                rp = d.get("rollout_path")
+                if rp:
+                    try:
+                        rel = str(Path(rp).relative_to(HOME))
+                        state_by_rel[rel] = d
+                    except ValueError:
+                        state_by_rel[rp] = d
+            c.close()
+
+        paths: list[Path] = []
+        for rel in (".codex/sessions", ".codex/archived_sessions"):
+            base = self.raw / rel
+            if base.is_dir():
+                paths.extend(sorted(base.rglob("*.jsonl")))
+
+        for saved in sorted(set(paths)):
+            rel_from_home = str(saved.relative_to(self.raw))
+            row = state_by_rel.get(rel_from_home, {})
+            file_uuid = UUID_RE.search(saved.stem)
+            identity = row.get("id") or (file_uuid.group(1) if file_uuid else saved.stem)
+            models, messages, events, date = set(), [], [], ""
+            current = None
+
+            for d in json_lines(saved, self.root, self.issues):
+                p = d.get("payload", {})
+                if not isinstance(p, dict):
+                    p = {}
+                dtype = d.get("type")
+                if dtype == "session_meta":
+                    if p.get("id", p.get("session_id")) == identity or not date:
+                        date = p.get("timestamp", d.get("timestamp", ""))
+                elif dtype == "turn_context":
+                    current = p.get("model")
+                    if current:
+                        models.add(current)
+                elif (
+                    dtype == "response_item"
+                    and p.get("type") == "message"
+                    and p.get("role") in ("user", "assistant")
+                ):
+                    text = visible_text(p.get("content"))
+                    if text:
+                        messages.append(
+                            {
+                                "role": p["role"],
+                                "text": text,
+                                "model": current if p["role"] == "assistant" else None,
+                            }
+                        )
+                elif dtype == "event_msg" and p.get("type") in ("user_message", "agent_message"):
+                    text = p.get("message", "")
+                    if text:
+                        events.append(
+                            {
+                                "role": "user" if p["type"] == "user_message" else "assistant",
+                                "text": text,
+                            }
+                        )
+
+            row = row or state_by_id.get(identity, {})
+            if not models and row.get("model"):
+                models.add(row["model"])
+            self.export(
+                "Codex",
+                identity,
+                row.get("title"),
+                date,
+                models,
+                messages or events,
+                [saved],
+                {
+                    "archived": bool(row.get("archived")),
+                    "model_attribution": (
+                        "Recorded turn contexts; thread model used only if no turn context model exists."
+                    ),
+                },
+            )
+
+    def render_claude(self) -> None:
+        log("Rendering Claude Code conversations...")
+        base = self.raw / ".claude/projects"
+        if not base.is_dir():
+            return
+        for saved in sorted(base.rglob("*.jsonl")):
+            if not saved.is_file():
+                continue
+            identity = str(saved.relative_to(base).with_suffix(""))
+            messages, models, date = [], set(), ""
+            for d in json_lines(saved, self.root, self.issues):
+                msg = d.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                if not date:
+                    date = d.get("timestamp", "")
+                model = msg.get("model")
+                if model and model != "<synthetic>":
+                    models.add(model)
+                text = visible_text(msg.get("content"))
+                if text and msg.get("role") in ("user", "assistant"):
+                    messages.append({"role": msg["role"], "text": text, "model": model})
+            title = next(
+                (m["text"][:160].replace("\n", " ") for m in messages if m["role"] == "user"),
+                identity,
+            )
+            self.export("Claude-Code", identity, title, date, models, messages, [saved])
+
+    def render_opencode(self) -> None:
+        log("Rendering OpenCode conversations...")
+        path = self.raw / ".local/share/opencode/opencode.db"
+        if not path.is_file():
+            return
+        c = connection(path)
+        for row in c.execute("select * from session order by time_created"):
+            messages, models = [], set()
+            for mr in c.execute(
+                "select * from message where session_id=? order by time_created,id",
+                (row["id"],),
+            ):
+                d = json.loads(mr["data"])
+                model = d.get("modelID")
+                if not model and isinstance(d.get("model"), dict):
+                    model = d["model"].get("modelID")
+                if model:
+                    models.add(model)
+                parts = []
+                for pr in c.execute(
+                    "select data from part where message_id=? order by time_created,id",
+                    (mr["id"],),
+                ):
+                    p = json.loads(pr["data"])
+                    if p.get("type") == "text":
+                        parts.append(p.get("text", ""))
+                if parts:
+                    messages.append(
+                        {
+                            "role": d.get("role", "message"),
+                            "text": "\n\n".join(parts),
+                            "model": model,
+                        }
+                    )
+            self.export(
+                "OpenCode",
+                row["id"],
+                row["title"],
+                row["time_created"],
+                models,
+                messages,
+                [path],
+            )
+        c.close()
+
+    def render_t3(self) -> None:
+        log("Rendering T3 Code conversations...")
+        path = self.raw / ".t3/userdata/statev2.sqlite"
+        if not path.is_file():
+            return
+        c = connection(path)
+        tables = {
+            r[0] for r in c.execute("select name from sqlite_master where type='table'")
+        }
+        if "orchestration_v2_projection_threads" in tables:
+            for row in c.execute(
+                "select * from orchestration_v2_projection_threads order by created_at"
+            ):
+                d = json.loads(row["payload_json"])
+                models, runs, messages = set(), {}, []
+                for rr in c.execute(
+                    "select run_id,payload_json from orchestration_v2_projection_runs where thread_id=?",
+                    (row["thread_id"],),
+                ):
+                    rd = json.loads(rr["payload_json"])
+                    model = (rd.get("modelSelection") or {}).get("model")
+                    runs[rr["run_id"]] = model
+                    if model:
+                        models.add(model)
+                if not models and (d.get("modelSelection") or {}).get("model"):
+                    models.add(d["modelSelection"]["model"])
+                for mr in c.execute(
+                    "select * from orchestration_v2_projection_messages where thread_id=? order by created_at,message_id",
+                    (row["thread_id"],),
+                ):
+                    md = json.loads(mr["payload_json"])
+                    text = md.get("text") or ""
+                    if md.get("attachments"):
+                        text += "\n\n[Attachment metadata retained in original records.]"
+                    if text:
+                        messages.append(
+                            {
+                                "role": md.get("role", mr["role"]),
+                                "text": text,
+                                "model": runs.get(mr["run_id"])
+                                if mr["role"] == "assistant"
+                                else None,
+                            }
+                        )
+                self.export(
+                    "T3-Code",
+                    row["thread_id"],
+                    row["title"],
+                    row["created_at"],
+                    models,
+                    messages,
+                    [path],
+                    {
+                        "model_attribution": (
+                            "Recorded per-run model selections; thread model used only if no runs specify a model."
+                        )
+                    },
+                )
+        if "projection_threads" in tables:
+            for row in c.execute("select * from projection_threads"):
+                selection = json.loads(row["model_selection_json"] or "{}")
+                messages = [
+                    dict(role=r["role"], text=r["text"])
+                    for r in c.execute(
+                        "select * from projection_thread_messages where thread_id=? order by created_at",
+                        (row["thread_id"],),
+                    )
+                ]
+                self.export(
+                    "T3-Code-legacy",
+                    row["thread_id"],
+                    row["title"],
+                    row["created_at"],
+                    [selection.get("model")],
+                    messages,
+                    [path],
+                )
+        c.close()
+
+    def render_antigravity(self) -> None:
+        log("Rendering Antigravity & Gemini CLI conversations...")
+        summary_db = self.raw / ".gemini/antigravity-cli/conversation_summaries.db"
+        summaries: dict[str, dict] = {}
+        if summary_db.is_file():
+            c = connection(summary_db)
+            for r in c.execute("select * from conversation_summaries"):
+                summaries[r["conversation_id"]] = dict(r)
+            c.close()
+
+        conv_dir = self.raw / ".gemini/antigravity-cli/conversations"
+        brain_dir = self.raw / ".gemini/antigravity-cli/brain"
+
+        conv_ids: set[str] = set()
+        if conv_dir.is_dir():
+            conv_ids.update(p.stem for p in conv_dir.glob("*.db"))
+        if brain_dir.is_dir():
+            for p in brain_dir.iterdir():
+                if not p.is_dir():
+                    continue
+                logs = p / ".system_generated/logs"
+                if (logs / "transcript_full.jsonl").is_file() or (logs / "transcript.jsonl").is_file():
+                    conv_ids.add(p.name)
+
+        for cid in sorted(conv_ids):
+            raw_paths: list[Path] = []
+            db_path = conv_dir / f"{cid}.db"
+            if db_path.is_file():
+                raw_paths.append(db_path)
+
+            logs_dir = brain_dir / cid / ".system_generated/logs"
+            tf_path = logs_dir / "transcript_full.jsonl"
+            t_path = logs_dir / "transcript.jsonl"
+            transcript_path = tf_path if tf_path.is_file() else (t_path if t_path.is_file() else None)
+            if transcript_path is not None:
+                raw_paths.append(transcript_path)
+
+            messages, models, date = [], set(), ""
+            if transcript_path is not None:
+                for d in json_lines(transcript_path, self.root, self.issues):
+                    if not date and d.get("created_at"):
+                        date = d["created_at"]
+                    model = d.get("model")
+                    if model:
+                        models.add(model)
+                    dtype = d.get("type")
+                    content = d.get("content")
+                    if dtype == "USER_INPUT" and isinstance(content, str) and content.strip():
+                        cleaned = clean_antigravity_user_input(content)
+                        if cleaned:
+                            messages.append({"role": "user", "text": cleaned, "model": None})
+                    elif dtype == "PLANNER_RESPONSE" and isinstance(content, str) and content.strip():
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "text": content.strip(),
+                                "model": model,
+                            }
+                        )
+
+            meta = summaries.get(cid, {})
+            if not date:
+                lmt = meta.get("last_modified_time")
+                if lmt and not str(lmt).startswith("0001-01-01"):
+                    date = str(lmt)
+            title = (meta.get("title") or "").strip() or (meta.get("preview") or "").strip()
+            if not title:
+                title = next(
+                    (m["text"][:160].replace("\n", " ") for m in messages if m["role"] == "user"),
+                    cid,
+                )
+
+            extra = {}
+            if transcript_path is not None:
+                extra["transcript_source"] = str(transcript_path.relative_to(self.root))
+                if not models:
+                    extra["model_attribution"] = (
+                        "Older Antigravity transcript without per-turn model metadata."
+                    )
+            else:
+                extra["format"] = (
+                    "SQLite with protobuf message payloads; preserved losslessly. "
+                    "No JSONL transcript was present."
+                )
+
+            self.export("Antigravity", cid, title, date, models, messages, raw_paths, extra)
+
+        # Gemini CLI JSON sessions, if present.
+        for rel in (".gemini/tmp", ".gemini/history"):
+            base = self.raw / rel
+            if not base.is_dir():
+                continue
+            for saved in sorted(base.rglob("session-*.json")):
+                if not saved.is_file():
+                    continue
+                try:
+                    d = json.loads(saved.read_text(encoding="utf-8"))
+                except Exception:
+                    self.issues.append(
+                        {
+                            "source": str(saved.relative_to(self.root)),
+                            "issue": "Could not parse Gemini CLI session JSON.",
+                        }
+                    )
+                    continue
+                messages, models = [], set()
+                for m in d.get("messages", []):
+                    if m.get("model"):
+                        models.add(m["model"])
+                    messages.append(
+                        {
+                            "role": m.get("type", m.get("role", "message")),
+                            "text": visible_text(m.get("content")),
+                            "model": m.get("model"),
+                        }
+                    )
+                self.export(
+                    "Gemini-CLI",
+                    d.get("sessionId", saved.stem),
+                    None,
+                    d.get("startTime"),
+                    models,
+                    messages,
+                    [saved],
+                )
+
+
+def swap_rendered_folders(dest: Path, render_stage: Path) -> None:
+    """Replace model folders in dest with freshly rendered ones (leaving _sources intact)."""
+    new_dirs = {p.name for p in render_stage.iterdir() if p.is_dir()}
+    for existing in list(dest.iterdir()):
+        if existing.name in RESERVED_TOP_LEVEL or existing.name.startswith("."):
+            continue
+        if existing.is_dir():
+            shutil.rmtree(existing)
+    for name in sorted(new_dirs):
+        shutil.move(str(render_stage / name), str(dest / name))
+
+
+def write_metadata_and_checksums(
+    dest: Path,
+    exporter: Exporter,
+    state: SyncState,
+    sync_stats: dict,
+    full_verify: bool,
+) -> dict:
+    log("Writing index, report, README, and SHA256SUMS...")
+    raw_dir = dest / "_sources"
+    counts = collections.Counter(m for r in exporter.records for m in r["models"])
+    sources = collections.Counter(r["source"] for r in exporter.records)
+
+    inventory = []
+    total_raw_bytes = 0
+    for p in sorted(raw_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        size = p.stat().st_size
+        total_raw_bytes += size
+        inventory.append(
+            {
+                "backup": str(p.relative_to(dest)),
+                "bytes": size,
+                "sha256": state.get_sha256(dest, p, force=full_verify),
+            }
+        )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    report = {
+        "updated_at_utc": now_iso,
+        "archive_mode": "incremental_additive",
+        "source_conversations": len(exporter.records),
+        "by_source": dict(sorted(sources.items())),
+        "by_model": dict(sorted(counts.items())),
+        "original_record_files": len(inventory),
+        "original_record_bytes": total_raw_bytes,
+        "last_sync_stats": sync_stats,
+        "website_histories": {
+            "status": "not backed up automatically",
+            "reason": (
+                "ChatGPT, Claude.ai, and Gemini web histories require manual account "
+                "data exports from each service."
+            ),
+        },
+        "limitations": [
+            "Conversations may occur in multiple apps, and multi-model conversations appear in each relevant model folder.",
+            "Older Antigravity sessions without recorded model metadata or JSONL transcripts are stored in unknown-Antigravity with their original SQLite databases preserved.",
+            "Application credential files and authentication tables are excluded. Conversation content is preserved unchanged and may itself contain sensitive values.",
+        ],
+        "issues": exporter.issues,
+        "database_row_counts": state.db_counts,
+    }
+
+    (dest / "backup-report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    (dest / "source-manifest.json").write_text(
+        json.dumps(inventory, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    with (dest / "conversations.jsonl").open("w", encoding="utf-8") as f:
+        for record in exporter.records:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with (dest / "index.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            ["source", "conversation_id", "title", "date", "models", "readable_messages"]
+        )
+        for record in exporter.records:
+            writer.writerow(
+                [
+                    record["source"],
+                    record["id"],
+                    record["title"],
+                    record["date"],
+                    ", ".join(record["models"]),
+                    record["message_count"],
+                ]
+            )
+
+    lines = [
+        "# AI conversation archive",
+        "",
+        f"Last updated: {now_iso}",
+        "",
+        f"{len(exporter.records)} source conversations across {len(sources)} applications, "
+        f"grouped into {len(counts)} model folders.",
+        "",
+        "This is a living, additive archive maintained by `backup-ai-conversations`. "
+        "Files in `_sources/` are never deleted when local apps prune old sessions "
+        "(such as Claude Code's 30-day cleanup).",
+        "",
+        "- Open any model folder to read Markdown (`.md`) transcripts and `.json` metadata.",
+        "- `index.csv` and `conversations.jsonl` list every conversation.",
+        "- `_sources/` holds original logs, attachments, Antigravity brain transcripts/artifacts, "
+        "and consistent SQLite snapshots (excluding auth/credential tables).",
+        "",
+        "## Models",
+        "",
+    ]
+    lines.extend(f"- {model}: {count} conversations" for model, count in sorted(counts.items()))
+    lines.extend(
+        [
+            "",
+            "## Verification",
+            "",
+            "`SHA256SUMS` covers every archive file except itself and internal lock/state caches. "
+            "Verify with: `sha256sum -c SHA256SUMS`",
+            "",
+        ]
+    )
+    (dest / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    shutil.copyfile(Path(__file__).resolve(), dest / "backup-script.py")
+
+    # Write SHA256SUMS (reusing cached hashes for untouched _sources files unless --full-verify).
+    checksum_lines = []
+    live_rels = set()
+    for p in sorted(dest.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        if p.name in {"SHA256SUMS", ".sync-state.json", ".backup.lock"}:
+            continue
+        rel = str(p.relative_to(dest))
+        live_rels.add(rel)
+        is_raw = rel.startswith("_sources/")
+        digest = state.get_sha256(dest, p, force=(full_verify or not is_raw))
+        checksum_lines.append(f"{digest}  {rel}\n")
+
+    # Prune stale entries from hash cache.
+    state.hashes = {k: v for k, v in state.hashes.items() if k in live_rels}
+    (dest / "SHA256SUMS").write_text("".join(checksum_lines), encoding="utf-8")
+    state.save()
+    return report
+
+
+def mirror_to_drive(dest: Path, drive_mount: Path, drive_dest: Path) -> bool:
+    """Incrementally mirror dest to the external BACKUP drive if mounted."""
+    if not drive_mount.is_mount():
+        log(f"Backup drive not mounted at {drive_mount}; skipping external mirror.")
+        return False
+
+    drive_dest.mkdir(parents=True, exist_ok=True)
+    log(f"Mirroring _sources/ additively to {drive_dest}/_sources ...")
+    # Additive sync for _sources (never delete on drive).
+    subprocess.run(
+        [
+            "rsync",
+            "-rt",
+            "--modify-window=2",
+            "--",
+            str(dest / "_sources") + "/",
+            str(drive_dest / "_sources") + "/",
+        ],
+        check=True,
+    )
+
+    log(f"Mirroring rendered transcripts and indexes to {drive_dest} ...")
+    subprocess.run(
+        [
+            "rsync",
+            "-rt",
+            "--modify-window=2",
+            "--delete",
+            "--exclude=/_sources/",
+            "--exclude=/.sync-state.json",
+            "--exclude=/.backup.lock",
+            "--",
+            str(dest) + "/",
+            str(drive_dest) + "/",
+        ],
+        check=True,
+    )
+    os.sync()
+    log(f"External mirror complete: {drive_dest}")
+    return True
+
+
+def verify_checksums(root: Path) -> int:
+    log(f"Verifying SHA256SUMS in {root} ...")
+    expected: dict[str, str] = {}
+    for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        checksum, rel = line.split("  ", 1)
+        expected[rel] = checksum
+        target = root / rel
+        if not target.is_file():
+            raise RuntimeError(f"Missing checksummed file: {target}")
+        if sha256_file(target) != checksum:
+            raise RuntimeError(f"Checksum mismatch: {target}")
+    log(f"Verified {len(expected)} files in {root}.")
+    return len(expected)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Incrementally back up local AI coding-agent transcripts."
+    )
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        default=DEFAULT_DEST,
+        help=f"Local archive directory (default: {DEFAULT_DEST})",
+    )
+    parser.add_argument(
+        "--drive-mount",
+        type=Path,
+        default=DEFAULT_DRIVE_MOUNT,
+        help=f"External drive mountpoint (default: {DEFAULT_DRIVE_MOUNT})",
+    )
+    parser.add_argument(
+        "--drive-dest",
+        type=Path,
+        default=DEFAULT_DRIVE_DEST,
+        help=f"External mirror directory (default: {DEFAULT_DRIVE_DEST})",
+    )
+    parser.add_argument(
+        "--no-drive",
+        action="store_true",
+        help="Skip mirroring to the external backup drive.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=Path,
+        default=None,
+        help="Seed _sources/ additively from an older backup folder before syncing.",
+    )
+    parser.add_argument(
+        "--full-verify",
+        action="store_true",
+        help="Re-hash every file from disk and verify SHA256SUMS.",
+    )
+    args = parser.parse_args()
+
+    os.umask(0o077)
+    dest: Path = args.dest
+    dest.mkdir(parents=True, exist_ok=True)
+    raw_dir = dest / "_sources"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    lock_path = dest / ".backup.lock"
+    with lock_path.open("w") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("Another backup-ai-conversations process is already running; exiting.")
+            return 1
+
+        state = SyncState(dest / ".sync-state.json")
+
+        if args.seed is not None:
+            seed_sources(args.seed, raw_dir)
+
+        sync_stats = sync_all_sources(raw_dir, state)
+
+        render_stage = Path(tempfile.mkdtemp(prefix=".render-", dir=dest))
+        try:
+            exporter = Exporter(dest, render_stage)
+            exporter.render_codex()
+            exporter.render_claude()
+            exporter.render_opencode()
+            exporter.render_t3()
+            exporter.render_antigravity()
+            swap_rendered_folders(dest, render_stage)
+        finally:
+            shutil.rmtree(render_stage, ignore_errors=True)
+
+        report = write_metadata_and_checksums(
+            dest, exporter, state, sync_stats, full_verify=args.full_verify
+        )
+
+        if args.full_verify:
+            verify_checksums(dest)
+
+        mirrored = False
+        if not args.no_drive:
+            mirrored = mirror_to_drive(dest, args.drive_mount, args.drive_dest)
+            if mirrored and args.full_verify:
+                verify_checksums(args.drive_dest)
+
+        summary = {
+            "dest": str(dest),
+            "mirrored_to_drive": str(args.drive_dest) if mirrored else None,
+            "source_conversations": report["source_conversations"],
+            "by_source": report["by_source"],
+            "by_model_count": len(report["by_model"]),
+            "by_model": report["by_model"],
+            "original_record_files": report["original_record_files"],
+            "original_record_gb": round(report["original_record_bytes"] / 1e9, 2),
+            "issues": len(report["issues"]),
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,8 @@
+[Unit]
+Description=Incremental backup of local AI coding-agent transcripts
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/backup-ai-conversations
+Nice=10
+IOSchedulingClass=idle
