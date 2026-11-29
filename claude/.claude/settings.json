@@ -39,6 +39,7 @@
   },
   "effortLevel": "medium",
   "awaySummaryEnabled": false,
+  "cleanupPeriodDays": 99999,
   "skipDangerousModePermissionPrompt": true,
   "editorMode": "vim",
   "skipAutoPermissionPrompt": true
