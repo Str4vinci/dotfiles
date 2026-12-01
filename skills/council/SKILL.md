@@ -1,15 +1,15 @@
 ---
 name: council
-description: Get independent read-only reviews or opinions from Claude Opus and GPT 6.2 Sol in parallel at high effort, then check and merge the findings. Use only when the user says "council" or invokes /council.
+description: Get independent read-only reviews or opinions from Claude Opus, GPT 6.2 Sol, and Gemini 4 Neon in parallel at high effort, then check and merge the findings. Use only when the user says "council" or invokes /council.
 ---
 
 # Council
 
-Claude Opus and GPT 6.2 Sol review the same material in parallel.
+Claude Opus, GPT 6.2 Sol, and Gemini 4 Neon review the same material in parallel.
 You collect their answers, check them, and report. There is **one round**,
 unless the user asks for another. Tokens are limited.
 
-This skill works in Claude Code and Codex. Both reviewers start fresh sessions.
+This skill works in Claude Code and Codex. All three reviewers start fresh sessions.
 You lead the review and verify their findings.
 
 ## Before you call the council
@@ -21,8 +21,8 @@ new ideas, do not fix code that will be replaced.
 
 ## Write the prompt
 
-Write one prompt file, for example `/tmp/council-<topic>.md`. Both
-reviewers get the same text. They do not see this conversation, so the prompt
+Write one prompt file, for example `/tmp/council-<topic>.md`. All
+three reviewers get the same text. They do not see this conversation, so the prompt
 must stand alone:
 
 - The user's request and why it matters.
@@ -39,12 +39,13 @@ must stand alone:
 ~/code/dotfiles/skills/_workers/council.sh <workdir> /tmp/council-<topic>.md
 ```
 
-The script starts both reviewers in parallel and waits for them.
+The script starts all three reviewers in parallel and waits for them.
 
 | Reviewer | Run by |
 | --- | --- |
 | Claude Opus, effort high | `claude-worker.sh` (`claude -p`, your own login, read-only tools) |
 | GPT Sol, effort high | `codex-worker.sh` (`codex exec`, read-only sandbox) |
+| Gemini Neon, effort high | `agy-worker.sh` (`agy --print`, plan mode, sandbox) |
 
 It prints one block per reviewer. The exit code is the number of reviewers that
 failed. A review takes minutes, so use a long timeout (at least 30 minutes):
@@ -93,6 +94,7 @@ Rounds: 1
 | --- | --- |
 | Claude Opus | 8/10 |
 | GPT Sol | 7/10 |
+| Gemini Neon | 8/10 |
 ```
 
 If a reviewer gives no score, write `no score`. Do not invent one. If the PR is

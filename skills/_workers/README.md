@@ -11,15 +11,24 @@ This folder is not a skill. It has no `SKILL.md`, and nothing links it into
 | --- | --- | --- | --- |
 | `codex-worker.sh` | OpenAI Codex (`codex exec`) | `read-only` sandbox | `workspace-write` sandbox, only `<workdir>`, no network |
 | `claude-worker.sh` | Claude Code (`claude -p`) | Read, Grep, Glob, read-only git | also Edit and Write; other shell commands blocked |
+| `agy-worker.sh` | Google Antigravity (`agy --print`) | `--mode plan --sandbox` | not supported |
 
-`council.sh <workdir> <prompt-file>` runs Claude Opus and GPT 6.2 Sol in parallel
-in read-only mode at high effort and prints both results. The council skill uses
+`council.sh <workdir> <prompt-file>` runs Claude Opus, GPT 6.2 Sol, and Gemini 4
+Neon in parallel in read-only mode at high effort and prints all three results. The council skill uses
 it in Claude Code and Codex.
 
 `claude-worker.sh` passes `--permission-mode default`, because the user default
 is `auto`, which would approve shell writes. It removes `ANTHROPIC_API_KEY` and
 `ANTHROPIC_AUTH_TOKEN`, so that the run uses your subscription login and not API
 billing. Do not add `--bare`: it skips the subscription login.
+
+`agy-worker.sh` runs the unmodified `agy` CLI once, headless, which the
+Antigravity terms permit (calling it as a subagent from another harness). Do
+not drive it turn by turn with `--input-format stream-json`, and never use its
+OAuth token outside `agy`: the terms forbid both. `agy` does not read the prompt
+from stdin, so a prompt over 100 KB is sent as a pointer to `prompt.md`. Keep
+**Enable Telemetry** off in `agy`'s `/config`, so that reviewed code is not used
+for training.
 
 ```sh
 <script> <label> <ro|rw> <workdir> <prompt-file> [extra CLI args...]
@@ -35,6 +44,7 @@ in `meta.txt`.
 
 - [Codex CLI](https://developers.openai.com/codex/cli), signed in (`codex login`).
 - Claude Code (`claude`), signed in with your own subscription.
+- Antigravity CLI (`agy`), signed in with a personal Google account.
 - Bash, git, and `jq`.
 
 ## Scope and safety
