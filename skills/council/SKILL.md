@@ -27,6 +27,8 @@ must stand alone:
 
 - The user's request and why it matters.
 - The files, the diff (`git diff <base>...HEAD`), or the PR number to look at.
+  Gemini Neon can read only files under `<workdir>` or under absolute paths
+  written in the prompt, so give the full path of each file outside `<workdir>`.
 - The constraints and the decisions that are already made, so that the
   reviewers do not argue them again.
 - "Read-only. Do not edit files, commit, or push."

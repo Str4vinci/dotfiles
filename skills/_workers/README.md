@@ -26,7 +26,10 @@ billing. Do not add `--bare`: it skips the subscription login.
 Antigravity terms permit (calling it as a subagent from another harness). Do
 not drive it turn by turn with `--input-format stream-json`, and never use its
 OAuth token outside `agy`: the terms forbid both. `agy` does not read the prompt
-from stdin, so a prompt over 100 KB is sent as a pointer to `prompt.md`. Keep
+from stdin, so a prompt over 100 KB is sent as a pointer to `prompt.md`. With
+`--sandbox`, `agy` can read only its workspace, so the script adds the folder of
+each existing absolute path that the prompt names outside `<workdir>` with
+`--add-dir`. A run that ends with an empty response counts as failed. Keep
 **Enable Telemetry** off in `agy`'s `/config`, so that reviewed code is not used
 for training.
 

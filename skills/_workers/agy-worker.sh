@@ -46,6 +46,25 @@ else
   prompt="Read the file $run_dir/prompt.md and follow the instructions in it exactly. It is your whole task."
   args=(--add-dir "$run_dir")
 fi
+
+# With --sandbox, agy reads only its workspace: the workdir plus each --add-dir.
+# The other workers can read any path, so prompts often name files outside the workdir.
+# Add the folder of each existing absolute path that the prompt names outside the workdir.
+workdir_real="$(realpath -e "$workdir")"
+declare -A extra_dirs=()
+while IFS= read -r path; do
+  path="${path/#\~/$HOME}"
+  path="$(sed -E 's/[.,:;]+$//' <<<"$path")"
+  real="$(realpath -eq -- "$path" 2>/dev/null)" || continue
+  [[ -d "$real" ]] || real="$(dirname -- "$real")"
+  [[ "$real" == / || "$real" == "$workdir_real" || "$real" == "$workdir_real"/* ]] && continue
+  extra_dirs["$real"]=1
+done < <(grep -oE '(~|/)[A-Za-z0-9._+/~-]+' "$prompt_file" | sort -u)
+for dir in "${!extra_dirs[@]}"; do
+  args+=(--add-dir "$dir")
+  echo "add-dir: $dir"
+done
+
 args+=("--print=$prompt" --mode plan --sandbox --output-format json)
 [[ -n "$resume_id" ]] && args+=(--conversation "$resume_id")
 cd "$workdir" || exit 2
@@ -56,8 +75,10 @@ json="$(grep -m1 '^{' "$run_dir/log.txt")"
 conv_id="$(jq -r '.conversation_id // empty' <<<"$json" 2>/dev/null)"
 agy_status="$(jq -r '.status // empty' <<<"$json" 2>/dev/null)"
 jq -r '.response // empty' <<<"$json" 2>/dev/null >"$run_dir/result.md"
-[[ -s "$run_dir/result.md" ]] || rm -f "$run_dir/result.md"
+grep -q '[^[:space:]]' "$run_dir/result.md" || rm -f "$run_dir/result.md"
 [[ $status -eq 0 && -n "$agy_status" && "$agy_status" != "SUCCESS" ]] && status=1
+# agy can report SUCCESS with an empty response, for example after a blocked file read.
+[[ $status -eq 0 && ! -f "$run_dir/result.md" ]] && { status=1; agy_status="${agy_status:-unknown} (empty response)"; }
 
 {
   echo "label: $label"

@@ -28,6 +28,8 @@ Do not hold back known fixes for the reviewer to find.
   the worker's network access when required.
 - In Claude Code, run scripts through Bash with `run_in_background: true` and
   a `timeout` of at least 1800000 ms.
+- Gemini Neon can read only files under `<workdir>` or under absolute paths
+  written in the prompt. Give the full path of each file outside `<workdir>`.
 - If the reviewer cannot start (CLI missing, not logged in, model not listed),
   tell the user. Do not put a different model in its place.
 - The run directory is `~/.cache/agent-workers/<ts>-<label>/`. See
