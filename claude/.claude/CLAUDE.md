@@ -18,6 +18,10 @@ Specifically, never emit:
 Commits are authored by the user alone. If a commit needs a checkpoint name, name
 it for the work being done, not for the tool doing it.
 
+## Shared agent instructions
+
+@~/.claude/AGENTS.md
+
 ## Keep tool output small
 
 Every line of tool output stays in context and is re-read on every later step.
