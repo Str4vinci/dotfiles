@@ -45,13 +45,33 @@ does not see this conversation, so the prompt must stand alone:
 - The constraints and decisions that are already made, so that the reviewer does
   not argue them again.
 - "Read-only. Do not edit files, commit, or push."
-- The answer format: findings as `file:line` with severity and a one-line
-  reason. For a code review, end with a last line `Score: N/10`.
+- For a review, state the decision the findings should inform (merge, leave
+  draft, implement a plan) and the scope (full change or follow-up diff).
+- For a targeted follow-up, include the prior findings to verify and ask the
+  reviewer to check for regressions. For a fresh review, share the full scope
+  and settled constraints without the prior findings. Keep earlier scores and
+  verdicts out of either prompt.
+- Ask for findings with a file and line (or a plan or design section), a short
+  reason, and whether each finding blocks the stated decision. List out-of-scope
+  ideas as follow-ups. For targeted checks, mark prior findings as resolved,
+  still open, or unverified.
+- Ask for one verdict for the stated decision and scope:
+  - **Ready** when the evidence supports proceeding. Minor findings can remain.
+  - **Needs changes** when a finding must be addressed first. Name the blocker.
+  - **Insufficient evidence** when missing evidence prevents a decision and no
+    blocker is established. Say what is missing and report any findings.
+- Request a new score out of 10 only if the user asks for one.
 
 ## Report
 
-Check each finding against the code before you report it: open the cited
-`file:line` and re-run the test. Then give the user the real findings, the ones
-you rejected with a one-line reason each, and the fixes you recommend. Fix the
-ones you agree with. Keep the scope small: list good ideas outside the task as
-follow-ups. Do not do them.
+Check each finding against the code before reporting it. Open the cited file
+and re-run the relevant test. Report the round, its decision and scope, the
+reviewer's verdict, and your verdict after checking the findings. In follow-up
+rounds, say which prior findings are resolved, still open, or unverified, and
+which findings are new. Report verified blockers, other findings, rejected
+findings with reasons, and the in-scope fixes you recommend.
+
+Include a score if the user requested one. When reporting a saved review,
+keep any existing score verbatim and label it a legacy score.
+
+Fix the findings you agree with. List good ideas outside the task as follow-ups.

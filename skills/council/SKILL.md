@@ -32,8 +32,22 @@ must stand alone:
 - The constraints and the decisions that are already made, so that the
   reviewers do not argue them again.
 - "Read-only. Do not edit files, commit, or push."
-- The answer format: findings as `file:line` with severity and a one-line
-  reason. For a code review, end with a last line `Score: N/10`.
+- For a review, state the decision the findings should inform (merge, leave
+  draft, implement a plan) and the scope (full change or follow-up diff).
+- For a targeted follow-up, include the prior findings to verify and ask the
+  reviewer to check for regressions. For a fresh review, share the full scope
+  and settled constraints without the prior findings. Keep earlier scores and
+  verdicts out of either prompt.
+- Ask for findings with a file and line (or a plan or design section), a short
+  reason, and whether each finding blocks the stated decision. List out-of-scope
+  ideas as follow-ups. For targeted checks, mark prior findings as resolved,
+  still open, or unverified.
+- Ask for one verdict for the stated decision and scope:
+  - **Ready** when the evidence supports proceeding. Minor findings can remain.
+  - **Needs changes** when a finding must be addressed first. Name the blocker.
+  - **Insufficient evidence** when missing evidence prevents a decision and no
+    blocker is established. Say what is missing and report any findings.
+- Request a new score out of 10 only if the user asks for one.
 
 ## Run the council
 
@@ -72,36 +86,44 @@ See `~/code/dotfiles/skills/_workers/README.md`.
 Check each finding against the code before you report it: open the cited
 `file:line` and re-run the test. Then give the user:
 
-1. The real findings, merged and de-duplicated, with the reviewers that raised
-   each one.
-2. Where the reviewers disagree, and your opinion.
-3. The findings you rejected, with a one-line reason each.
-4. The fixes you recommend, in scope only.
+1. The round, its decision and scope, and each reviewer's verdict.
+2. In follow-up rounds, which prior findings are resolved, still open, or
+   unverified, and which findings are new.
+3. Verified findings, merged and de-duplicated, with the reviewers that raised
+   each one. Identify blockers and explain disagreements that affect the decision.
+4. Findings you rejected and why, followed by your verdict and in-scope fixes.
 
 Then fix the findings that you agree with. **Do not start a second round
 unless the user asks.** A fresh review of the fixed code is a new round.
 
-## Scores in the PR
+## Review record in the PR
 
-For a code review that ends in a pull request, put this section in the PR
-description, before the model and harness line at the end. Add one column per
-round:
+For a code review that ends in a pull request, keep a `## Council review`
+section in the PR description before the model and harness line. Add one
+column per round. Record each reviewer's verdict as given, or `no verdict`
+when absent. Below the table, summarize each round's decision, scope, and
+verified outcome so readers can tell what was actually checked. Include any
+score the user requested alongside the verdict.
+
+Keep scores already recorded for earlier rounds verbatim and label their
+columns `legacy score`. If a saved review supplies only a score, report it as
+a legacy score. Use the reviewer's own words if they also gave a verdict.
 
 ```markdown
 ## Council review
 
-Rounds: 1
+| Reviewer | Round 1 (legacy score) | Round 2 |
+| --- | --- | --- |
+| Claude Opus | 8/10 | Ready |
+| GPT Sol | 7/10 | Needs changes |
+| Gemini Neon | 8/10 | Ready |
 
-| Reviewer | Round 1 |
-| --- | --- |
-| Claude Opus | 8/10 |
-| GPT Sol | 7/10 |
-| Gemini Neon | 8/10 |
+Round 2 checked the fix diff for merge blockers. Two prior blockers were
+resolved. One new blocker was verified and remains open.
 ```
 
-If a reviewer gives no score, write `no score`. Do not invent one. If the PR is
-open, edit the description (`gh pr edit --body-file`). Do not post a comment.
-If there is no PR, put the table in your final reply.
+If the PR is open, edit the description (`gh pr edit --body-file`). Do not
+post a comment. If there is no PR, put the table in your final reply.
 
 ## Keep the scope small
 
