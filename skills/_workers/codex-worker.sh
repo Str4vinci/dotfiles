@@ -40,12 +40,13 @@ cp "$prompt_file" "$run_dir/prompt.md"
 echo "run_dir: $run_dir"
 
 # `resume` accepts neither --color, -s, nor -C, so pass the sandbox as config and cd instead.
-common=(-c "sandbox_mode=\"$sandbox\"" -o "$run_dir/result.md")
+# --skip-git-repo-check: a workdir need not be a git repository (an analysis folder, say).
+common=(-c "sandbox_mode=\"$sandbox\"" --skip-git-repo-check -o "$run_dir/result.md")
 cd "$workdir" || exit 2
 if [[ -n "$resume_id" ]]; then
-  codex exec resume "${common[@]}" "$@" "$resume_id" - <"$prompt_file" >"$run_dir/log.txt" 2>&1
+  codex exec resume "${common[@]}" ${1+"$@"} "$resume_id" - <"$prompt_file" >"$run_dir/log.txt" 2>&1
 else
-  codex exec "${common[@]}" --color never -C "$workdir" "$@" - <"$prompt_file" >"$run_dir/log.txt" 2>&1
+  codex exec "${common[@]}" --color never -C "$workdir" ${1+"$@"} - <"$prompt_file" >"$run_dir/log.txt" 2>&1
 fi
 status=$?
 

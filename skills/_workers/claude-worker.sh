@@ -46,13 +46,14 @@ mkdir -p "$run_dir"
 cp "$prompt_file" "$run_dir/prompt.md"
 echo "run_dir: $run_dir"
 
+# Bash 3.2 (macOS) treats an empty array as unset under set -u, hence the ${a[@]+...} guards below.
 resume_args=()
 [[ -n "$resume_id" ]] && resume_args=(--resume "$resume_id")
 
 cd "$workdir" || exit 2
 # -- ends the variadic --allowedTools list; the prompt comes from stdin.
 env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
-  claude -p --output-format json "${mode_args[@]}" "${resume_args[@]}" "$@" -- \
+  claude -p --output-format json "${mode_args[@]}" ${resume_args[@]+"${resume_args[@]}"} ${1+"$@"} -- \
   <"$prompt_file" >"$run_dir/log.txt" 2>&1
 status=$?
 

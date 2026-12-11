@@ -45,30 +45,45 @@ if (( $(wc -c <"$prompt_file") <= 100000 )); then
 else
   prompt="Read the file $run_dir/prompt.md and follow the instructions in it exactly. It is your whole task."
   args=(--add-dir "$run_dir")
+  long_prompt=1
 fi
 
 # With --sandbox, agy reads only its workspace: the workdir plus each --add-dir.
 # The other workers can read any path, so prompts often name files outside the workdir.
 # Add the folder of each existing absolute path that the prompt names outside the workdir.
-workdir_real="$(realpath -e "$workdir")"
-declare -A extra_dirs=()
-while IFS= read -r path; do
-  path="${path/#\~/$HOME}"
-  path="$(sed -E 's/[.,:;]+$//' <<<"$path")"
-  real="$(realpath -eq -- "$path" 2>/dev/null)" || continue
-  [[ -d "$real" ]] || real="$(dirname -- "$real")"
-  [[ "$real" == / || "$real" == "$workdir_real" || "$real" == "$workdir_real"/* ]] && continue
-  extra_dirs["$real"]=1
-done < <(grep -oE '(~|/)[A-Za-z0-9._+/~-]+' "$prompt_file" | sort -u)
-for dir in "${!extra_dirs[@]}"; do
+# Portable to bash 3.2 and BSD tools (macOS): no associative arrays, no GNU realpath -e.
+real_path() {
+  [[ -e "$1" ]] || return 1
+  if [[ -d "$1" ]]; then (cd -- "$1" && pwd -P)
+  else printf '%s/%s\n' "$(cd -- "$(dirname -- "$1")" && pwd -P)" "$(basename -- "$1")"; fi
+}
+workdir_real="$(real_path "$workdir")"
+extra_dirs="$(
+  grep -oE '(~|/)[A-Za-z0-9._+/~-]+' "$prompt_file" | sort -u | while IFS= read -r path; do
+    path="${path/#\~/$HOME}"
+    path="$(sed -E 's/[.,:;]+$//' <<<"$path")"
+    real="$(real_path "$path" 2>/dev/null)" || continue
+    [[ -d "$real" ]] || real="$(dirname -- "$real")"
+    [[ "$real" == / || "$real" == "$workdir_real" || "$real" == "$workdir_real"/* ]] && continue
+    echo "$real"
+  done | sort -u
+)"
+# Headless agy cannot ask for permission, so it denies file reads outside a trusted workspace.
+# Grant read_file for exactly the workspace folders, for this run only (--settings is never saved).
+grants="\"read_file($workdir_real)\""
+while IFS= read -r dir; do
+  [[ -n "$dir" ]] || continue
   args+=(--add-dir "$dir")
+  grants+=",\"read_file($dir)\""
   echo "add-dir: $dir"
-done
+done <<<"$extra_dirs"
+[[ -n "${long_prompt:-}" ]] && grants+=",\"read_file($run_dir)\""
+args+=(--settings "{\"permissions\":{\"allow\":[$grants]}}")
 
 args+=("--print=$prompt" --mode plan --sandbox --output-format json)
 [[ -n "$resume_id" ]] && args+=(--conversation "$resume_id")
 cd "$workdir" || exit 2
-agy "${args[@]}" "$@" >"$run_dir/log.txt" 2>&1
+agy "${args[@]}" ${1+"$@"} >"$run_dir/log.txt" 2>&1
 status=$?
 
 json="$(grep -m1 '^{' "$run_dir/log.txt")"
