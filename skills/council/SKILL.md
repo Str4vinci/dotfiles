@@ -1,11 +1,13 @@
 ---
 name: council
-description: Get independent read-only reviews or opinions from Claude Opus, GPT 6.2 Sol, and Gemini 4 Neon in parallel at high effort, then check and merge the findings. Use only when the user says "council" or invokes /council.
+description: Get independent read-only reviews or opinions from Claude Opus, GPT 6.2 Sol, and Gemini 4 Neon in parallel at high effort, then check and merge the findings. GPT 6.3 Astra replaces GPT Sol when the user asks for Astra. Use only when the user says "council" or invokes /council.
 ---
 
 # Council
 
 Claude Opus, GPT 6.2 Sol, and Gemini 4 Neon review the same material in parallel.
+If the user asks for Astra (for example "council with astra"), GPT 6.3 Astra
+takes the GPT seat instead of GPT Sol.
 You collect their answers, check them, and report. There is **one round**,
 unless the user asks for another. Tokens are limited.
 
@@ -55,12 +57,18 @@ must stand alone:
 ~/code/dotfiles/skills/_workers/council.sh <workdir> /tmp/council-<topic>.md
 ```
 
+To use GPT 6.3 Astra instead of GPT Sol, put `--astra` first:
+
+```bash
+~/code/dotfiles/skills/_workers/council.sh --astra <workdir> /tmp/council-<topic>.md
+```
+
 The script starts all three reviewers in parallel and waits for them.
 
 | Reviewer | Run by |
 | --- | --- |
 | Claude Opus, effort high | `claude-worker.sh` (`claude -p`, your own login, read-only tools) |
-| GPT Sol, effort high | `codex-worker.sh` (`codex exec`, read-only sandbox) |
+| GPT Sol (or GPT Astra with `--astra`), effort high | `codex-worker.sh` (`codex exec`, read-only sandbox) |
 | Gemini Neon, effort high | `agy-worker.sh` (`agy --print`, plan mode, sandbox) |
 
 It prints one block per reviewer. The exit code is the number of reviewers that

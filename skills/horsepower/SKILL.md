@@ -19,7 +19,7 @@ review, use `/reviewer` (one model) or `/council` (two models).
 
 - Use the invoking app's default unless the user names another worker.
 - When using a GPT worker for design and model decisions, use
-  `-m gpt-6.2-astra -c model_reasoning_effort="high"`.
+  `-m gpt-6.3-astra -c model_reasoning_effort="high"`.
 - Always pass the model arguments, even when they match `~/.codex/config.toml`.
 
 ## Start a worker

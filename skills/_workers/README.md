@@ -14,7 +14,8 @@ This folder is not a skill. It has no `SKILL.md`, and nothing links it into
 | `agy-worker.sh` | Google Antigravity (`agy --print`) | `--mode plan --sandbox` | not supported |
 
 `council.sh <workdir> <prompt-file>` runs Claude Opus, GPT 6.2 Sol, and Gemini 4
-Neon in parallel in read-only mode at high effort and prints all three results. The council skill uses
+Neon in parallel in read-only mode at high effort and prints all three results. With
+`--astra` first, GPT 6.3 Astra runs in place of GPT 6.2 Sol. The council skill uses
 it in Claude Code and Codex.
 
 `claude-worker.sh` passes `--permission-mode default`, because the user default
