@@ -28,7 +28,10 @@ three reviewers get the same text. They do not see this conversation, so the pro
 must stand alone:
 
 - The user's request and why it matters.
-- The files, the diff (`git diff <base>...HEAD`), or the PR number to look at.
+- The files, the diff, or the PR to look at. Gemini Neon has no shell: it
+  cannot run `git diff`, `git show`, or `gh`. Save each diff or commit to a file
+  first (`git diff <base>...HEAD > /tmp/council-<topic>.diff`) and give its
+  path. Do not name a git command in the prompt.
   Gemini Neon can read only files under `<workdir>` or under absolute paths
   written in the prompt, so give the full path of each file outside `<workdir>`.
 - The constraints and the decisions that are already made, so that the

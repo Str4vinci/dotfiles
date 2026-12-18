@@ -39,11 +39,14 @@ echo "run_dir: $run_dir"
 # Never use --input-format stream-json to drive it turn by turn, and never reuse its OAuth token.
 # agy does not read the prompt from stdin, and one argument is capped at 128 KiB,
 # so a long prompt goes in as a pointer to its copy in the run directory.
+# Headless agy denies every shell command, and one denial ends the run with an empty answer.
+# Prompts written for all reviewers often name git commands, so say this before every task.
+notice="You have no shell in this session. Every command (git, grep, ls, cat, gh) is denied, and one denied command ends the session before you can answer. Use only the tools that read files, list directories, and search file contents. If the task names a git command, a commit, or a PR, read the files it names instead. If you cannot get the content you need from files, say so in your answer and review what you can read."
 if (( $(wc -c <"$prompt_file") <= 100000 )); then
-  prompt="$(cat "$prompt_file")"
+  prompt="$notice"$'\n\n'"$(cat "$prompt_file")"
   args=()
 else
-  prompt="Read the file $run_dir/prompt.md and follow the instructions in it exactly. It is your whole task."
+  prompt="$notice"$'\n\n'"Read the file $run_dir/prompt.md and follow the instructions in it exactly. It is your whole task."
   args=(--add-dir "$run_dir")
   long_prompt=1
 fi
@@ -89,6 +92,7 @@ status=$?
 json="$(grep -m1 '^{' "$run_dir/log.txt")"
 conv_id="$(jq -r '.conversation_id // empty' <<<"$json" 2>/dev/null)"
 agy_status="$(jq -r '.status // empty' <<<"$json" 2>/dev/null)"
+denied="$(jq -r '[.denied_actions[]?.display_name] | unique | join(", ")' <<<"$json" 2>/dev/null)"
 jq -r '.response // empty' <<<"$json" 2>/dev/null >"$run_dir/result.md"
 grep -q '[^[:space:]]' "$run_dir/result.md" || rm -f "$run_dir/result.md"
 [[ $status -eq 0 && -n "$agy_status" && "$agy_status" != "SUCCESS" ]] && status=1
@@ -101,6 +105,7 @@ grep -q '[^[:space:]]' "$run_dir/result.md" || rm -f "$run_dir/result.md"
   echo "workdir: $workdir"
   echo "session_id: ${conv_id:-$resume_id}"
   echo "agy_status: ${agy_status:-unknown}"
+  [[ -n "$denied" ]] && echo "denied: $denied (headless agy has no shell; put the content in a file)"
   echo "exit: $status"
 } >"$run_dir/meta.txt"
 

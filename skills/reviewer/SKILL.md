@@ -44,7 +44,9 @@ Write the prompt to a file, for example `/tmp/review-<topic>.md`. The reviewer
 does not see this conversation, so the prompt must stand alone:
 
 - What to review and why it matters.
-- The files, the diff (`git diff <base>...HEAD`), or the PR number.
+- The files, the diff (`git diff <base>...HEAD`), or the PR number. For Gemini
+  Neon, save the diff or commit to a file first and give its path: Neon has no
+  shell, so it cannot run `git` or `gh`.
 - The constraints and decisions that are already made, so that the reviewer does
   not argue them again.
 - "Read-only. Do not edit files, commit, or push."
